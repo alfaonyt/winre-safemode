@@ -1,4 +1,4 @@
-﻿#requires -Version 5.1
+#requires -Version 5.1
 #requires -RunAsAdministrator
 <#
 Manage Safe Mode through Windows Recovery Environment (Windows 10/11).
