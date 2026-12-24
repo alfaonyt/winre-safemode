@@ -8,6 +8,8 @@ Safe Mode remains set until cleared in WinRE. No duplicate loader is created.
 Persistent preferences survive successful WinRE boots; repeated automatic
 recovery while Safe Mode is already set opens stock recovery as a loop guard.
 Only configuration and an original recovery image backup are retained.
+Routine operations check registration without copying or hashing WinRE.
+Installation records two fingerprints once; explicit repair and removal use direct reads.
 Keep a verified system backup and independent recovery media. Encrypted OS volumes are not supported.
 #>
 $ErrorActionPreference = 'Stop'
@@ -64,17 +66,15 @@ function Copy-RecoveryFile([string]$Source, [string]$Destination) {
         $item = Get-Item -LiteralPath $copy -Force
         if ($item.Length -le 0) { throw 'Copied recovery image is empty.' }
         $item.Attributes = [IO.FileAttributes]::Normal
-        Copy-Item -LiteralPath $copy -Destination $Destination -Force
-        if ((Get-FileHash -LiteralPath $copy -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $Destination -Algorithm SHA256).Hash) {
-            throw 'Backup does not match the copied recovery image.'
-        }
+        Move-Item -LiteralPath $copy -Destination $Destination -Force
     } finally {
         Assert-PlainTree $stage
         Remove-Item -LiteralPath $stage -Recurse -Force
     }
 }
-function Backup-RegisteredImage([string]$Location, [string]$Destination, [switch]$SkipImageInfo) {
-    # Capture the active image before changing recovery registration.
+function Access-RegisteredImage([string]$Location, [string]$Destination, [switch]$HashOnly) {
+    # Copy once for installation, or read the image directly for explicit inspection.
+    if (-not $HashOnly -and -not $Destination) { throw 'A destination is required for copying WinRE.' }
     $m = [regex]::Match($Location, '(?i)^\\\\\?\\GLOBALROOT\\device\\harddisk(\d+)\\partition(\d+)(\\.+)$')
     if (-not $m.Success) { throw "Unrecognized registered recovery path: $Location" }
     $disk = [uint32]$m.Groups[1].Value
@@ -101,13 +101,13 @@ function Backup-RegisteredImage([string]$Location, [string]$Destination, [switch
     $failures = @()
     foreach ($path in @($paths | Select-Object -Unique)) {
         try {
+            if ($HashOnly) {
+                return (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
+            }
             if ($path -match '^[A-Za-z]:\\') {
                 $src = Get-Item -LiteralPath $path -Force
                 if ($src.PSIsContainer -or $src.Length -le 0) { throw 'Recovery image is not a nonempty file.' }
                 Copy-Item -LiteralPath $path -Destination $Destination -Force
-                if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $Destination -Algorithm SHA256).Hash) {
-                    throw 'Backup does not match the registered source image.'
-                }
             } else {
                 Copy-RecoveryFile $path $Destination
             }
@@ -126,20 +126,20 @@ function Backup-RegisteredImage([string]$Location, [string]$Destination, [switch
             $access = $letter[0] + ':'
             $added = $false
             try {
-                Add-PartitionAccessPath -DiskNumber $disk -PartitionNumber $number -AccessPath $access -ErrorAction Stop
+                $null = Add-PartitionAccessPath -DiskNumber $disk -PartitionNumber $number -AccessPath $access -ErrorAction Stop
                 $added = $true
                 $check = Get-Partition -DriveLetter $letter[0]
                 if ($check.DiskNumber -ne $disk -or $check.PartitionNumber -ne $number) { throw 'Temporary drive does not map to the registered partition.' }
                 $path = $access + $relative
-                Copy-Item -LiteralPath $path -Destination $Destination -Force
-                if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $Destination -Algorithm SHA256).Hash) {
-                    throw 'Backup does not match the registered source image.'
+                if ($HashOnly) {
+                    return (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
                 }
+                Copy-Item -LiteralPath $path -Destination $Destination -Force
                 $copied = $true
             } catch { $failures += "Temporary recovery access: $_" }
             finally {
                 if ($added) {
-                    Remove-PartitionAccessPath -DiskNumber $disk -PartitionNumber $number -AccessPath $access -ErrorAction Stop
+                    $null = Remove-PartitionAccessPath -DiskNumber $disk -PartitionNumber $number -AccessPath $access -ErrorAction Stop
                 }
             }
         }
@@ -151,8 +151,7 @@ function Backup-RegisteredImage([string]$Location, [string]$Destination, [switch
     $file = Get-Item -LiteralPath $Destination -Force
     if ($file.Length -le 0) { throw 'Backup image is empty.' }
     $file.Attributes = [IO.FileAttributes]::Normal
-    if (-not $SkipImageInfo) { $null = Invoke-Tool $Dism @('/Get-ImageInfo', "/ImageFile:$Destination", '/Index:1') -Quiet }
-    Write-Host "Backed up registered WinRE image to $Destination"
+    Write-Host "Copied registered WinRE image to $Destination"
 }
 function Assert-PlainVolume {
     # Fail closed if encryption status cannot be established.
@@ -207,9 +206,12 @@ function Confirm-Action([string]$Prompt) {
     return $false
 }
 function Assert-RecoveryActive($s) {
-    # The registered partition number is not an identity: REAgentC may relocate
-    # the WIM. Verify the actual image instead of trusting or rejecting a path.
-    Assert-WrapperRegistered $s
+    # Routine operations do not copy, mount or hash the registered WIM.
+    $location = Get-ReLocation
+    if (-not $location) { throw 'WinRE has no active registered location. Use option 9 to inspect or re-enable it.' }
+    if ($location -ine $s.Location) {
+        Write-Warning 'WinRE location changed. Continuing without an image identity check. Use option 9 if the wrapper may have been replaced.'
+    }
 }
 function Has-SupportedState($s) {
     return ($null -ne $s -and $null -ne $s.PSObject.Properties['Schema'] -and $s.Schema -eq $Schema)
@@ -290,40 +292,31 @@ function Assert-OriginalRegistered($s) {
     $loc = Get-ReLocation
     if (-not $loc) { throw 'WinRE is not enabled.' }
     if (Test-ManagedLocation $loc) { throw 'Restored WinRE is still registered inside the configuration directory. Keeping backup and state.' }
-    $session = Session-Path $s
-    $check = Join-Path $session 'verify-stock.wim'
-    try {
-        Backup-RegisteredImage $loc $check -SkipImageInfo
-        if ((Get-FileHash -LiteralPath $check -Algorithm SHA256).Hash -ne $s.OriginalHash) {
-            throw 'Active recovery image does not match the saved original. Keeping backup and state.'
-        }
-    } finally { if (Test-Path -LiteralPath $check) { Remove-Item -LiteralPath $check -Force } }
+    if ((Access-RegisteredImage -Location $loc -HashOnly) -ne $s.OriginalHash) {
+        throw 'Active recovery image does not match the saved original. Keeping backup and state.'
+    }
 }
 function Assert-WrapperRegistered($s) {
     $location = Get-ReLocation
     if (-not $location) {
         throw 'WinRE has no active registered location. Use option 9 to inspect or attempt re-enable from normal Windows. No request was armed.'
     }
-    $session = Session-Path $s
-    $check = Join-Path $session 'verify-current.wim'
-    try {
-        Backup-RegisteredImage $location $check -SkipImageInfo
-        if ((Get-FileHash -LiteralPath $check -Algorithm SHA256).Hash -ne $s.CustomHash) {
-            throw 'The active WinRE image is not the installed wrapper (possibly a Windows update). No request was armed. Inspect option 9; do not overwrite a newer recovery image blindly.'
-        }
-        if ($location -ine $s.Location) {
-            Write-Host "Verified wrapper at new location: $location"
-            $s.Location = $location
-            Save-State $s
-        }
-    } finally { if (Test-Path -LiteralPath $check) { Remove-Item -LiteralPath $check -Force } }
+    # Used only for explicit inspection and before destructive restoration.
+    if ((Access-RegisteredImage -Location $location -HashOnly) -ne $s.CustomHash) {
+        throw 'The active WinRE image is not the installed wrapper (possibly a Windows update). Do not overwrite a newer recovery image blindly.'
+    }
+    if ($location -ine $s.Location) {
+        Write-Host "Verified wrapper at new location: $location"
+        $s.Location = $location
+        Save-State $s
+    }
 }
 function Restore-Image($s) {
     $session = Session-Path $s
     $backup = Join-Path $session 'original.wim'
     if (-not (Test-Path -LiteralPath $backup -PathType Leaf)) { throw 'Original WIM backup is missing.' }
     if ((Get-FileHash -LiteralPath $backup -Algorithm SHA256).Hash -ne $s.OriginalHash) { throw 'Original WIM backup hash mismatch.' }
-    # Prepare a second copy before disabling the active recovery image.
+    # Stage a single restore copy before disabling the active image.
     $restoreDir = Join-Path $session ('restore-' + [guid]::NewGuid().ToString('N'))
     $null = New-Item -ItemType Directory -Path $restoreDir
     Copy-Item -LiteralPath $backup -Destination (Join-Path $restoreDir 'winre.wim') -Force
@@ -341,14 +334,15 @@ function Restore-Image($s) {
     if ($useStandard) {
         if (-not (Test-Path -LiteralPath $standard)) { $null = New-Item -ItemType Directory -Path $standard }
         if (Test-Path -LiteralPath $standardWim) { (Get-Item -LiteralPath $standardWim -Force).Attributes = [IO.FileAttributes]::Normal }
-        Copy-Item -LiteralPath $backup -Destination $standardWim -Force
+        Move-Item -LiteralPath (Join-Path $restoreDir 'winre.wim') -Destination $standardWim -Force
         $restoreDir = $standard
     } else {
         # Do not overwrite an unidentified standard WIM. Use an ordinary stock
         # recovery staging path outside the configuration directory instead.
+        $preparedWim = Join-Path $restoreDir 'winre.wim'
         $restoreDir = Join-Path $standard ('StockWinRE-' + $s.Session)
         $null = New-Item -ItemType Directory -Path $restoreDir -Force
-        Copy-Item -LiteralPath $backup -Destination (Join-Path $restoreDir 'winre.wim') -Force
+        Move-Item -LiteralPath $preparedWim -Destination (Join-Path $restoreDir 'winre.wim') -Force
     }
     $null = Invoke-Tool $ReAgent @('/setreimage','/path',$restoreDir)
     $null = Invoke-Tool $ReAgent @('/enable')
@@ -621,8 +615,7 @@ function Install-Wrapper {
     if (-not (Confirm-Action 'Install WinRE Safe Mode? Confirm you have a verified backup and recovery media.')) { return }
     if (Test-Path -LiteralPath $Root) {
         if ($null -eq $existing) { throw 'Unrecognized configuration directory. Inspect it before installing.' }
-        # Keep previous backup until new installation completes. Remove old
-        # sessions only after verifying the newly registered wrapper.
+        # Keep previous backup until the new registration completes.
         if (Test-ManagedLocation $loc) { throw 'The recovery image is inside the configuration directory. Restore the original image before reinstalling.' }
     } else { $null = New-Item -ItemType Directory -Path $Root }
     if ((Get-Item -LiteralPath $Root -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unexpected reparse point at configuration directory.' }
@@ -642,7 +635,7 @@ function Install-Wrapper {
     $mountAttempted = $false
     $disableAttempted = $false
     try {
-        Backup-RegisteredImage $loc $backup
+        Access-RegisteredImage $loc $backup
         $s.OriginalHash = (Get-FileHash -LiteralPath $backup -Algorithm SHA256).Hash
         Save-State $s
         Copy-Item -LiteralPath $backup -Destination $custom -Force
@@ -680,13 +673,8 @@ function Install-Wrapper {
         $null = Invoke-Tool $ReAgent @('/enable')
         $s.Location = Get-ReLocation
         if (-not $s.Location) { throw 'Custom WinRE registration did not report an active location.' }
-        $active = Join-Path $session 'verify-custom.wim'
-        try {
-            Backup-RegisteredImage $s.Location $active
-            if ((Get-FileHash -LiteralPath $active -Algorithm SHA256).Hash -ne $s.CustomHash) {
-                throw 'Active WinRE image does not match the newly built wrapper.'
-            }
-        } finally { if (Test-Path -LiteralPath $active) { Remove-Item -LiteralPath $active -Force } }
+        # REAgentC succeeded and reports an active location. Do not copy or
+        # rehash the registered WIM; option 9 offers an explicit identity check.
         $s.Status = 'Installed'
         Save-State $s
         Write-Host 'Installed. No request or persistent preference is armed.' -ForegroundColor Green
@@ -922,9 +910,10 @@ function Restore-ExistingConfiguration {
     $hash = ''
     $mounted = $false
     try {
-        Backup-RegisteredImage $location $check
-        $hash = (Get-FileHash -LiteralPath $check -Algorithm SHA256).Hash
+        $hash = Access-RegisteredImage -Location $location -HashOnly
         if ($hash -ne $s.OriginalHash) {
+            # A copy is needed only here, to inspect the older wrapper's contents.
+            Access-RegisteredImage $location $check
             $null = Invoke-Tool $Dism @('/Mount-Image', "/ImageFile:$check", '/Index:1', "/MountDir:$mount", '/ReadOnly')
             $mounted = $true
             $cmd = Join-Path $mount ('Windows\System32\' + $WrapperName)
